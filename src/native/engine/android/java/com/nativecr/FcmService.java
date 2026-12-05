@@ -1,133 +1,199 @@
-// src/native/engine/android/java/com/nativecr/FcmService.java
-//
-// Firebase Cloud Messaging service — receives remote push notifications and
-// bridges them back to Crystal code.
-//
-// SETUP REQUIRED in the host app's build.gradle:
-//
-//   // project-level build.gradle
-//   classpath 'com.google.gms:google-services:4.4.0'
-//
-//   // app-level build.gradle
-//   apply plugin: 'com.google.gms.google-services'
-//   implementation 'com.google.firebase:firebase-messaging:23.4.0'
-//
-// Also add google-services.json (downloaded from Firebase console) to
-// your app/ directory.
-//
-// Register this service in AndroidManifest.xml:
-//
-//   <service
-//       android:name="com.nativecr.FcmService"
-//       android:exported="false">
-//     <intent-filter>
-//       <action android:name="com.google.firebase.MESSAGING_EVENT" />
-//     </intent-filter>
-//   </service>
 
 package com.nativecr;
 
 import android.util.Log;
+import android.os.Handler;
+import android.os.Looper;
 
-// Guard against projects that don't have Firebase SDK — compile-time
-// conditional achieved by wrapping in a try-catch at runtime.
-// If Firebase is not on the classpath the class simply won't be used.
-// When Firebase IS present, extend FirebaseMessagingService normally.
+import java.util.Map;
 
 public class FcmService extends com.google.firebase.messaging.FirebaseMessagingService {
+
     private static final String TAG = "NativeCR.FCM";
 
-    // All native callbacks are posted to the main thread — see PushManager.
-    private static final android.os.Handler MAIN =
-        new android.os.Handler(android.os.Looper.getMainLooper());
+    private static final Handler MAIN =
+        new Handler(Looper.getMainLooper());
 
-    private static void postToNative(Runnable r) {
-        MAIN.post(r);
+    private static void postToNative(Runnable runnable) {
+        MAIN.post(runnable);
     }
 
-    // Called when a new FCM registration token is generated.
+    // Called when Firebase generates a new registration token.
     @Override
-    public void onNewToken(String token) {
+    public void onNewToken(final String token) {
         super.onNewToken(token);
-        Log.d(TAG, "New FCM token: " + token);
-        PushManager.storeToken(token != null ? token : "");
+
+        final String safeToken = token != null ? token : "";
+
+        Log.d(TAG, "New FCM token received");
+
+        PushManager.storeToken(safeToken);
+
         postToNative(new Runnable() {
             @Override
             public void run() {
                 try {
-                    nativeOnTokenRefresh(token != null ? token : "");
+                    nativeOnTokenRefresh(safeToken);
                 } catch (UnsatisfiedLinkError e) {
-                    Log.w(TAG, "Native lib not ready for token callback: " + e.getMessage());
+                    Log.w(TAG, "Native library not ready: " + e.getMessage());
                 } catch (Exception e) {
-                    Log.e(TAG, "Error in token refresh callback: " + e.getMessage());
+                    Log.e(TAG, "Token callback error: " + e.getMessage());
                 }
             }
         });
     }
 
-    // Called when a push message is received while the app is in the foreground.
+    // Called when a push message arrives while the app is in the foreground.
     @Override
-    public void onMessageReceived(com.google.firebase.messaging.RemoteMessage message) {
+    public void onMessageReceived(
+            com.google.firebase.messaging.RemoteMessage message) {
+
         super.onMessageReceived(message);
 
         String title = "";
         String body = "";
-        String payload = "{}";
 
-        com.google.firebase.messaging.RemoteMessage.Notification notif =
+        com.google.firebase.messaging.RemoteMessage.Notification notification =
             message.getNotification();
-        if (notif != null) {
-            title = notif.getTitle() != null ? notif.getTitle() : "";
-            body  = notif.getBody()  != null ? notif.getBody()  : "";
+
+        if (notification != null) {
+            title = notification.getTitle() != null
+                ? notification.getTitle() : "";
+
+            body = notification.getBody() != null
+                ? notification.getBody() : "";
         }
 
-        // Build payload JSON from the data map.
-        StringBuilder sb = new StringBuilder("{");
+        // Build JSON payload from Firebase data.
+        StringBuilder json = new StringBuilder("{");
+
         boolean first = true;
-        for (java.util.Map.Entry<String, String> entry : message.getData().entrySet()) {
-            if (!first) sb.append(",");
-            sb.append("\"").append(escapeJson(entry.getKey())).append("\":");
-            sb.append("\"").append(escapeJson(entry.getValue())).append("\"");
+
+        for (Map.Entry<String, String> entry :
+                message.getData().entrySet()) {
+
+            if (!first) {
+                json.append(",");
+            }
+
+            json.append("\"")
+                .append(escapeJson(entry.getKey()))
+                .append("\":\"")
+                .append(escapeJson(entry.getValue()))
+                .append("\"");
+
             first = false;
         }
-        sb.append("}");
-        payload = sb.toString();
 
-        Log.d(TAG, "Message received: " + title);
+        json.append("}");
+
+        // Make captured variables final for Java 8.
+        final String callbackTitle = title;
+        final String callbackBody = body;
+        final String callbackPayload = json.toString();
+
+        Log.d(TAG, "Message received: " + callbackTitle);
 
         // Show a local notification for foreground messages.
-        if (!title.isEmpty() || !body.isEmpty()) {
+        if (!callbackTitle.isEmpty() || !callbackBody.isEmpty()) {
+
             NotificationHelper.showNotification(
                 (int) System.currentTimeMillis(),
-                "default", title, body,
-                null, null, null, 0,
+                "default",
+                callbackTitle,
+                callbackBody,
+                null,
+                null,
+                null,
+                0,
                 androidx.core.app.NotificationCompat.PRIORITY_HIGH,
-                true, null, true, 0,
-                payload, false, ""
+                true,
+                null,
+                true,
+                0,
+                callbackPayload,
+                false,
+                ""
             );
         }
 
-        // Fire the Crystal callback (posted to the main thread — see PushManager).
+        // Send message to Crystal on the main thread.
         postToNative(new Runnable() {
             @Override
             public void run() {
                 try {
-                    nativeOnMessageReceived(title, body, payload);
+                    nativeOnMessageReceived(
+                        callbackTitle,
+                        callbackBody,
+                        callbackPayload
+                    );
                 } catch (UnsatisfiedLinkError e) {
-                    Log.w(TAG, "Native lib not ready for message callback: " + e.getMessage());
+                    Log.w(TAG, "Native library not ready: " + e.getMessage());
                 } catch (Exception e) {
-                    Log.e(TAG, "Error in message callback: " + e.getMessage());
+                    Log.e(TAG, "Message callback error: " + e.getMessage());
                 }
             }
         });
     }
 
-    private static String escapeJson(String s) {
-        return s.replace("\\", "\\\\").replace("\"", "\\\"")
-                .replace("\n", "\\n").replace("\r", "\\r");
+    // Escape JSON strings correctly.
+    private static String escapeJson(String value) {
+        if (value == null) {
+            return "";
+        }
+
+        StringBuilder result = new StringBuilder();
+
+        for (int i = 0; i < value.length(); i++) {
+            char c = value.charAt(i);
+
+            switch (c) {
+                case '"':
+                    result.append("\\\"");
+                    break;
+
+                case '\\':
+                    result.append("\\\\");
+                    break;
+
+                case '\b':
+                    result.append("\\b");
+                    break;
+
+                case '\f':
+                    result.append("\\f");
+                    break;
+
+                case '\n':
+                    result.append("\\n");
+                    break;
+
+                case '\r':
+                    result.append("\\r");
+                    break;
+
+                case '\t':
+                    result.append("\\t");
+                    break;
+
+                default:
+                    if (c < 0x20) {
+                        result.append(String.format("\\u%04x", (int) c));
+                    } else {
+                        result.append(c);
+                    }
+            }
+        }
+
+        return result.toString();
     }
 
-    // ── Crystal callbacks (implemented in push_notifications.cr bridge) ────
+    // Crystal native callbacks.
     private static native void nativeOnTokenRefresh(String token);
-    private static native void nativeOnMessageReceived(String title, String body, String payload);
+
+    private static native void nativeOnMessageReceived(
+        String title,
+        String body,
+        String payload
+    );
 }

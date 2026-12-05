@@ -1,3 +1,4 @@
+
 name: Release
 
 on:
@@ -7,6 +8,10 @@ on:
   workflow_dispatch:
 
 jobs:
+  # ==========================================================
+  # Existing Linux and macOS release builds
+  # ==========================================================
+
   build-matrix:
     runs-on: ${{ matrix.runs-on }}
     strategy:
@@ -16,14 +21,17 @@ jobs:
             target: x86_64-linux-gnu
             artifact-name: native.cr-linux-x86_64
             os-label: linux-x86-64
+
           - runs-on: ubuntu-24.04-arm
             target: aarch64-linux-gnu
             artifact-name: native.cr-linux-arm64
             os-label: linux-arm64
+
           - runs-on: macos-15
             target: aarch64-apple-darwin
             artifact-name: native.cr-darwin-arm64
             os-label: darwin-arm64
+
     steps:
       - uses: actions/checkout@v4
 
@@ -35,50 +43,139 @@ jobs:
       - name: Install Shards
         run: shards install
 
-      # ubuntu-26.04's libcrypto.a pulls zstd + jitter-entropy; the static
-      # link on the x86-64 leg needs both archives (same story as the
-      # Build CLI for x86-64 workflow). ARM64/macOS legs are unaffected.
-      - name: Install static-link deps (x86-64 leg only)
+      # Static linking dependencies for Linux x86-64.
+      - name: Install static-link dependencies
         if: matrix.target == 'x86_64-linux-gnu'
         run: |
-          sudo apt-get update -q && sudo apt-get install -y -q libzstd-dev zlib1g-dev
+          sudo apt-get update -q
+          sudo apt-get install -y -q \
+            libzstd-dev \
+            zlib1g-dev
+
           sudo apt-get install -y -q libjitterentropy-dev || {
-            git clone --depth 1 https://github.com/smuellerDD/jitterentropy-library /tmp/jitter
+            git clone --depth 1 \
+              https://github.com/smuellerDD/jitterentropy-library \
+              /tmp/jitter
+
             make -C /tmp/jitter
+
             JIT_A=$(find /tmp/jitter -name '*.a' | head -1)
+
             sudo cp "$JIT_A" /usr/local/lib/libjitterentropy.a
           }
 
-      - name: Build CLI (Release)
+      - name: Build CLI
         run: |
-          # x86-64 leg: wrap cc so -lzstd/-ljitterentropy land AFTER
-          # libcrypto.a (Crystal places user flags before pkg-config libs;
-          # static archives are order-sensitive).
           if [ "${{ matrix.target }}" = "x86_64-linux-gnu" ]; then
             printf '#!/bin/sh\nexec /usr/bin/cc "$@" -lzstd -L/usr/local/lib -ljitterentropy\n' > ccwrap
             chmod +x ccwrap
             export CC="$PWD/ccwrap"
           fi
-          # Fully static linking is Linux-only; on macOS -static dies with
-          # "library 'crt0.o' not found" (the standalone darwin workflow
-          # has never passed --static).
+
           STATIC_FLAG=""
+
           if [ "${{ matrix.target }}" != "aarch64-apple-darwin" ]; then
             STATIC_FLAG="--static"
           fi
-          crystal build src/native.cr -o native.cr --release $STATIC_FLAG --target ${{ matrix.target }}
 
-      - name: Upload Artifact
+          crystal build src/native.cr \
+            -o native.cr \
+            --release \
+            $STATIC_FLAG \
+            --target "${{ matrix.target }}"
+
+      - name: Upload CLI artifact
         uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.artifact-name }}
           path: native.cr
+          if-no-files-found: error
+
+  # ==========================================================
+  # Android build
+  # ==========================================================
+
+  build-android:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android SDK and NDK
+        run: |
+          sdkmanager --install \
+            "platform-tools" \
+            "platforms;android-34" \
+            "build-tools;34.0.0" \
+            "ndk;25.2.9519653"
+
+          yes | sdkmanager --licenses
+
+      - name: Build Android native object and Java archive
+        working-directory: src/native/engine/android
+        run: |
+          export ANDROID_NDK="$ANDROID_HOME/ndk/25.2.9519653"
+          export ANDROID_NDK_HOME="$ANDROID_NDK"
+          export ANDROID_SDK_ROOT="$ANDROID_HOME"
+
+          make deps
+          make
+
+      - name: Download Gradle wrapper JAR
+        run: |
+          mkdir -p release-assets
+
+          curl -fL \
+            https://raw.githubusercontent.com/gradle/gradle/v8.7.0/gradle/wrapper/gradle-wrapper.jar \
+            -o release-assets/gradle-wrapper.jar
+
+          test -s release-assets/gradle-wrapper.jar
+
+      - name: Prepare Android artifacts
+        run: |
+          mkdir -p release-assets
+
+          test -s src/native/engine/android/build/native_engine.o
+          test -s src/native/engine/android/build/libnative_cr_android.jar
+
+          cp src/native/engine/android/build/native_engine.o \
+            release-assets/native_engine.o
+
+          cp src/native/engine/android/build/libnative_cr_android.jar \
+            release-assets/libnative_cr_android.jar
+
+          ls -lh release-assets/
+
+      - name: Upload Android artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: native.cr-android
+          path: release-assets/*
+          if-no-files-found: error
+
+  # ==========================================================
+  # Create GitHub release
+  # ==========================================================
 
   create-release:
-    needs: build-matrix
+    needs:
+      - build-matrix
+      - build-android
+
     runs-on: ubuntu-latest
+
     permissions:
       contents: write
+
     steps:
       - uses: actions/checkout@v4
 
@@ -87,33 +184,82 @@ jobs:
         with:
           path: ./artifacts
 
-      # Asset names MUST match scripts/postinstall.sh's download URLs
-      # (native.cr-${OS}-${ARCH} with OS=linux/darwin, ARCH=x86_64/arm64).
-      # CHECKSUMS is generated here and verified by postinstall — any
-      # binary that reaches a user has a published sha256 to check
-      # against. Note: the checksum travels in the same release as the
-      # artifacts, so it detects corruption, not a compromised release
-      # (signed releases / cosign are the follow-up for authenticity).
+      # ------------------------------------------------------
+      # Prepare release assets
+      # ------------------------------------------------------
+
       - name: Prepare release assets
         run: |
           mkdir -p release-assets
 
-          # Artifact names already match the postinstall download scheme
-          # (native.cr-${OS}-${ARCH}); copy straight across.
-          for name in native.cr-linux-x86_64 native.cr-linux-arm64 native.cr-darwin-arm64; do
+          # Existing CLI binaries.
+          for name in \
+            native.cr-linux-x86_64 \
+            native.cr-linux-arm64 \
+            native.cr-darwin-arm64
+          do
             if [ -f "artifacts/$name/native.cr" ]; then
               cp "artifacts/$name/native.cr" "release-assets/$name"
               chmod +x "release-assets/$name"
             else
-              echo "::error::artifact $name missing — refusing to publish without it"
+              echo "::error::Missing artifact: $name"
               exit 1
             fi
           done
 
-          cd release-assets
-          sha256sum native.cr-* > CHECKSUMS
+          # Android outputs and Gradle wrapper.
+          for file in \
+            native_engine.o \
+            libnative_cr_android.jar \
+            gradle-wrapper.jar
+          do
+            found=$(find artifacts -type f -name "$file" -print -quit)
 
-          ls -la .
+            if [ -z "$found" ]; then
+              echo "::error::Missing Android asset: $file"
+              exit 1
+            fi
+
+            cp "$found" "release-assets/$file"
+          done
+
+          ls -lh release-assets/
+
+      # ------------------------------------------------------
+      # Generate individual SHA-256 checksums
+      # ------------------------------------------------------
+
+      - name: Generate individual SHA-256 checksums
+        working-directory: release-assets
+        run: |
+          set -euo pipefail
+
+          for file in \
+            native.cr-linux-x86_64 \
+            native.cr-linux-arm64 \
+            native.cr-darwin-arm64 \
+            native_engine.o \
+            libnative_cr_android.jar \
+            gradle-wrapper.jar
+          do
+            sha256sum "$file" > "$file.sha256"
+          done
+
+          # Combined checksum file for convenience.
+          sha256sum \
+            native.cr-linux-x86_64 \
+            native.cr-linux-arm64 \
+            native.cr-darwin-arm64 \
+            native_engine.o \
+            libnative_cr_android.jar \
+            gradle-wrapper.jar \
+            > CHECKSUMS
+
+          ls -lh .
+
+      # ------------------------------------------------------
+      # Publish GitHub release
+      # ------------------------------------------------------
 
       - name: Create Release
         uses: softprops/action-gh-release@v1
